@@ -1,6 +1,6 @@
 [package]
 name = "proxybase-cli"
-version = "0.1.61"
+version = "0.1.62"
 edition = "2021"
 description = "Official ProxyBase command-line client"
 license = "MIT"
