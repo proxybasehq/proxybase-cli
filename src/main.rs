@@ -1985,6 +1985,26 @@ async fn re_authenticate_single(backend_url: &str) -> Result<String> {
     Ok(auth.session_token)
 }
 
+/// True when the error chain represents an authentication failure.
+///
+/// The backend now rejects missing/invalid tokens with HTTP 401 *before* the
+/// WebSocket upgrade, so the failure arrives as `tungstenite::Error::Http`
+/// wrapped in an anyhow context. `anyhow::Error::to_string()` only prints the
+/// outermost context ("Failed to connect WebSocket"), which is why this walks
+/// the full chain. Older backends still send an in-band `AUTH_EXPIRED` marker.
+fn is_auth_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if cause.to_string().contains("AUTH_EXPIRED") {
+            return true;
+        }
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(resp))
+                if resp.status().as_u16() == 401
+        )
+    })
+}
+
 /// Exponential backoff with ±20% jitter so multiple sellers/daemons do not
 /// reconnect in lockstep after an outage.
 fn jittered_backoff(secs: u64) -> Duration {
@@ -2027,7 +2047,7 @@ async fn run_single_path_loop(
                 backoff_secs = 1;
                 eprintln!("[{}] Disconnected. Reconnecting...", path_id);
             }
-            Err(e) if e.to_string().contains("AUTH_EXPIRED") || e.to_string().contains("401") => {
+            Err(e) if is_auth_error(&e) => {
                 eprintln!("[{}] Session token expired. Re-authenticating...", path_id);
                 match re_authenticate_single(backend_url).await {
                     Ok(new_token) => {
@@ -2251,7 +2271,7 @@ pub(crate) async fn run_multiplexed_tunnel_loop(
                     }
                 }
             }
-            Err(e) if e.to_string().contains("AUTH_EXPIRED") || e.to_string().contains("401") => {
+            Err(e) if is_auth_error(&e) => {
                 if let Some(ref c) = cancel_token {
                     if c.is_cancelled() {
                         return;
@@ -2415,7 +2435,8 @@ async fn try_multiplexed_tunnel_connection(
     }
 
     if !ack_received {
-        anyhow::bail!("MULTIPLEX_ACK_TIMEOUT");
+        // Must match the fallback guard in `run_multiplexed_tunnel_loop`.
+        anyhow::bail!("MULTIPLEX_UNSUPPORTED");
     }
 
     let (relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -3662,6 +3683,37 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn http_error(status: u16) -> tokio_tungstenite::tungstenite::Error {
+        let resp = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(status)
+            .body(None)
+            .expect("valid response");
+        tokio_tungstenite::tungstenite::Error::Http(resp)
+    }
+
+    #[test]
+    fn test_is_auth_error_detects_wrapped_401() {
+        let err = anyhow::Error::new(http_error(401)).context("Failed to connect WebSocket");
+        assert!(
+            is_auth_error(&err),
+            "pre-upgrade 401 must survive anyhow context wrapping"
+        );
+    }
+
+    #[test]
+    fn test_is_auth_error_ignores_other_errors() {
+        let err = anyhow::Error::new(http_error(502)).context("Failed to connect WebSocket");
+        assert!(!is_auth_error(&err));
+
+        let err = anyhow::anyhow!("Connection watchdog: no message in 90s");
+        assert!(!is_auth_error(&err));
+    }
+
+    #[test]
+    fn test_is_auth_error_detects_legacy_in_band_marker() {
+        assert!(is_auth_error(&anyhow::anyhow!("AUTH_EXPIRED")));
+    }
 
     fn make_upstream(addr: &str, user: &str, pass: &str) -> UpstreamProxy {
         UpstreamProxy {
