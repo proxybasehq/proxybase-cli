@@ -172,14 +172,18 @@ enum Commands {
 enum WalletCmd {
     /// Generate a new wallet
     Create,
-    /// Import an existing mnemonic. Without --hd-index uses the legacy
-    /// raw-seed derivation; with --hd-index derives the BIP-44 child
-    /// wallet at m/44'/60'/0'/0/{index} from the master phrase.
+    /// Import an existing mnemonic using standard BIP-44 derivation
+    /// (m/44'/60'/0'/0/0, same as the web console). Use --hd-index to derive
+    /// another child of a fleet master phrase, or --legacy to restore a
+    /// phrase created by a pre-0.19 CLI/GUI (raw seed-prefix derivation).
     Import {
         phrase: String,
         /// BIP-44 HD child derivation index
         #[arg(long)]
         hd_index: Option<u32>,
+        /// Use the legacy raw-seed derivation (pre-0.19 CLI/GUI wallets)
+        #[arg(long, conflicts_with = "hd_index")]
+        legacy: bool,
     },
     /// Show wallet info
     Info,
@@ -2728,21 +2732,21 @@ async fn main() -> Result<()> {
                 println!("Mnemonic (SAVE THIS SECURELY):");
                 println!("  {}", mnemonic);
             }
-            WalletCmd::Import { phrase, hd_index } => {
+            WalletCmd::Import { phrase, hd_index, legacy } => {
                 let mut wm = libproxybase::WalletManager::new(wallet_dir())?;
                 // Keystore password comes from PROXYBASE_PASSWORD (containers),
                 // defaulting to "" for interactive/legacy use. load_wallet()
                 // tries the same order, so both sides stay consistent.
                 let password = std::env::var("PROXYBASE_PASSWORD").unwrap_or_default();
-                match hd_index {
-                    Some(index) => {
-                        wm.import_hd(&phrase, index, &password)?;
-                        println!("Wallet imported successfully (HD index {}: m/44'/60'/0'/0/{})", index, index);
-                    }
-                    None => {
-                        wm.import(&phrase, &password)?;
-                        println!("Wallet imported successfully!");
-                    }
+                if legacy {
+                    wm.import_legacy(&phrase, &password)?;
+                    println!("Wallet imported successfully (legacy raw-seed derivation)");
+                } else if let Some(index) = hd_index {
+                    wm.import_hd(&phrase, index, &password)?;
+                    println!("Wallet imported successfully (HD index {}: m/44'/60'/0'/0/{})", index, index);
+                } else {
+                    wm.import(&phrase, &password)?;
+                    println!("Wallet imported successfully (BIP-44 m/44'/60'/0'/0/0)");
                 }
                 println!("Address: {}", wm.address().unwrap_or("unknown"));
             }
@@ -4061,9 +4065,10 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Wallet { cmd: WalletCmd::Import { hd_index, .. } } => {
-                // No flag → legacy raw-seed import (backward compatible)
+            Commands::Wallet { cmd: WalletCmd::Import { hd_index, legacy, .. } } => {
+                // No flag → standard BIP-44 index 0 (matches the web console)
                 assert!(hd_index.is_none());
+                assert!(!legacy);
             }
             _ => panic!("expected wallet import"),
         }
@@ -4083,6 +4088,34 @@ mod tests {
             }
             _ => panic!("expected wallet import"),
         }
+
+        let cli = Cli::try_parse_from([
+            "proxybase-cli",
+            "wallet",
+            "import",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "--legacy",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Wallet { cmd: WalletCmd::Import { legacy, hd_index, .. } } => {
+                assert!(legacy);
+                assert!(hd_index.is_none());
+            }
+            _ => panic!("expected wallet import"),
+        }
+
+        // --legacy and --hd-index are mutually exclusive
+        assert!(Cli::try_parse_from([
+            "proxybase-cli",
+            "wallet",
+            "import",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "--legacy",
+            "--hd-index",
+            "1",
+        ])
+        .is_err());
     }
 
     #[test]
